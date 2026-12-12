@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Damien Stuart
+# Project and support: https://github.com/damienstuart/Telescope_Spikes
 """
 Telescope Spikes for Siril 1.4.x
 ====================================
