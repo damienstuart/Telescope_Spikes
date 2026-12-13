@@ -13,6 +13,8 @@ from support import (
     SolvedFakeSiril,
     WindowDriver,
     catalog_starfield,
+    linear_catalog_starfield,
+    linear_starfield,
     tsp,
     starfield,
 )
@@ -72,19 +74,23 @@ def open_window(qapp, messages, tmp_path):
 
     By default the image isn't plate-solved. Pass ``catalog``, a dict of
     SolvedFakeSiril options ({} for the defaults), for a plate-solved star
-    field with a local star catalog.
+    field with a local star catalog. With ``linear`` the star field is a
+    linear stars-only image.
     """
     opened: list[WindowDriver] = []
 
     def open_(
-        scene_size: tuple[int, int] = SMALL_SCENE, catalog: dict | None = None
+        scene_size: tuple[int, int] = SMALL_SCENE,
+        catalog: dict | None = None,
+        linear: bool = False,
     ) -> WindowDriver:
         if catalog is None:
-            scene = starfield(*scene_size)
+            scene = linear_starfield(*scene_size) if linear else starfield(*scene_size)
             # Siril hands over bottom-up rows.
             siril = FakeSiril(np.ascontiguousarray(np.flipud(scene)))
         else:
-            scene, stars = catalog_starfield(*scene_size)
+            make_scene = linear_catalog_starfield if linear else catalog_starfield
+            scene, stars = make_scene(*scene_size)
             workdir = tmp_path / f"siril_workdir_{len(opened)}"
             workdir.mkdir()
             siril = SolvedFakeSiril(

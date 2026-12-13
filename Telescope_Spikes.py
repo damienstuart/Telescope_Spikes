@@ -6,13 +6,17 @@
 Telescope Spikes for Siril 1.4.x
 ====================================
 
-Adds diffraction spikes to the stars of a stretched image, with a live
-preview, and pushes the result straight back to Siril. On plate-solved images
-stars are chosen from Siril's star catalog, so full images with nebulae and
-galaxies get spikes only on stars; stars-only images can instead have their
-stars detected in the image.
+Adds diffraction spikes to the stars of a stretched image, or of a linear
+stars-only image, with a live preview, and pushes the result straight back to
+Siril. On plate-solved images stars are chosen from Siril's star catalog, so
+full images with nebulae and galaxies get spikes only on stars; stars-only
+images can instead have their stars detected in the image.
 
 Features:
+  * Linear stars-only images: the preview shows the image with an adjustable
+    preview stretch, and spikes are drawn on that view. Send to Siril undoes
+    the stretch, so the spikes are added to the linear data and stretch along
+    with the stars. Linear images are recognized automatically.
   * Spike patterns: 4, 6 or 8 spikes, or the JWST and Roman space-telescope
     patterns (the 4-spike cross is Hubble's), with a separate length for
     secondary spikes. Spikes are equally bright at every angle and meet at the
@@ -318,6 +322,156 @@ def luminance(rgb: np.ndarray) -> np.ndarray:
         + 0.7152 * rgb[..., 1]
         + 0.0722 * rgb[..., 2]
     ).astype(np.float32)
+
+
+# ----- linear images -------------------------------------------------------------
+
+# Image types offered, as (key, label). Spikes are drawn on a linear image's
+# preview stretch and added to its linear data.
+IMAGE_TYPES = (
+    ("stretched", "Stretched"),
+    ("linear", "Linear (stars-only)"),
+)
+# Star pixels are brighter than the image's background by STAR_PIXEL_SIGMAS
+# times its noise, which is at least STAR_PIXEL_NOISE_FLOOR. Each star
+# contributes a similar mix of levels, so their statistics don't depend on
+# how many stars there are.
+STAR_PIXEL_SIGMAS = 10.0
+STAR_PIXEL_NOISE_FLOOR = 1e-5
+# An image whose brightest 5% of star pixels start below this level is taken
+# to be linear. A linear image's star pixels are mostly faint wings; a
+# stretch lifts them far above it.
+LINEAR_GUESS_PERCENTILE = 95.0
+LINEAR_GUESS_LEVEL = 0.15
+# Preview stretch strength runs from 0%, which leaves the image unchanged
+# (midtones balance 0.5), to 100%, midtones balance PREVIEW_MIDTONE_MIN. The
+# automatic strength stretches the level below which 90% of star pixels lie
+# to PREVIEW_STRETCH_TARGET.
+PREVIEW_MIDTONE_MIN = 1e-4
+PREVIEW_STRETCH_PERCENTILE = 90.0
+PREVIEW_STRETCH_TARGET = 0.3
+# Image statistics sample every n-th row and column.
+STATISTICS_STEP = 3
+# Rows per block when stretching a full-resolution image, which bounds the
+# memory used for temporary values.
+STRETCH_BLOCK_ROWS = 256
+
+
+def mtf(x: np.ndarray, midtone: float) -> np.ndarray:
+    """
+    Siril's midtones transfer function (the mtf command with low 0 and high
+    1): 0 and 1 stay put and ``midtone`` maps to 0.5. Midtones balance 0.5
+    leaves values unchanged; smaller balances stretch harder. Computed in
+    float64.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    m = float(midtone)
+    return (m - 1.0) * x / ((2.0 * m - 1.0) * x - m)
+
+
+def inverse_mtf(y: np.ndarray, midtone: float) -> np.ndarray:
+    """Undo ``mtf(x, midtone)``: the transfer function with balance 1 - midtone."""
+    return mtf(y, 1.0 - float(midtone))
+
+
+def stretch_image(rgb: np.ndarray, midtone: float) -> np.ndarray:
+    """``mtf`` applied to a whole image, block by block, as float32."""
+    out = np.empty(rgb.shape, dtype=np.float32)
+    for start in range(0, rgb.shape[0], STRETCH_BLOCK_ROWS):
+        block = slice(start, start + STRETCH_BLOCK_ROWS)
+        out[block] = mtf(rgb[block], midtone)
+    return out
+
+
+def spikes_to_linear(
+    linear_base: np.ndarray,
+    stretched_base: np.ndarray,
+    stretched_result: np.ndarray,
+    midtone: float,
+) -> np.ndarray:
+    """
+    The linear image with the spikes that were drawn on its stretched copy.
+
+    ``stretched_base`` is ``linear_base`` stretched with ``mtf(…, midtone)``
+    and ``stretched_result`` is that copy with spikes. Undoing the stretch on
+    both and taking the difference gives the light the spikes add, in linear
+    units. Measuring it against the stretched copy rather than
+    ``linear_base`` cancels the rounding of the round trip, so pixels the
+    spikes do not touch come back exactly equal to ``linear_base``, and
+    stretching the result with the same ``mtf`` gives ``stretched_result``.
+    """
+    out = np.empty(linear_base.shape, dtype=np.float32)
+    for start in range(0, linear_base.shape[0], STRETCH_BLOCK_ROWS):
+        block = slice(start, start + STRETCH_BLOCK_ROWS)
+        added = inverse_mtf(stretched_result[block], midtone) - inverse_mtf(
+            stretched_base[block], midtone
+        )
+        out[block] = np.clip(linear_base[block] + np.maximum(added, 0.0), 0.0, 1.0)
+    return out
+
+
+class StarPixelLevels(NamedTuple):
+    """Luminance levels of an image's star pixels (see STAR_PIXEL_SIGMAS)."""
+
+    # The automatic preview stretch takes this level, below which
+    # PREVIEW_STRETCH_PERCENTILE percent of star pixels lie, to
+    # PREVIEW_STRETCH_TARGET.
+    stretch: float
+    # LINEAR_GUESS_PERCENTILE percent of star pixels lie below this level;
+    # below LINEAR_GUESS_LEVEL the image is taken to be linear.
+    linear_guess: float
+
+
+def star_pixel_levels(rgb: np.ndarray) -> StarPixelLevels:
+    """
+    Levels of the image's star pixels, estimated from a sample of its
+    pixels. An image without star pixels is measured over all its pixels.
+    """
+    sample = luminance(rgb[::STATISTICS_STEP, ::STATISTICS_STEP]).ravel()
+    background = float(np.median(sample))
+    noise = max(
+        1.4826 * float(np.median(np.abs(sample - background))), STAR_PIXEL_NOISE_FLOOR
+    )
+    stars = sample[sample > background + STAR_PIXEL_SIGMAS * noise]
+    if stars.size == 0:
+        stars = sample
+    stretch, linear_guess = np.percentile(
+        stars, [PREVIEW_STRETCH_PERCENTILE, LINEAR_GUESS_PERCENTILE]
+    )
+    return StarPixelLevels(float(stretch), float(linear_guess))
+
+
+def looks_linear(levels: StarPixelLevels) -> bool:
+    """Whether an image with these star pixel levels looks linear (unstretched)."""
+    return levels.linear_guess < LINEAR_GUESS_LEVEL
+
+
+def automatic_midtone(levels: StarPixelLevels) -> float:
+    """
+    Midtones balance that stretches an image's ``levels.stretch`` to
+    PREVIEW_STRETCH_TARGET, within the Preview stretch range.
+    """
+    level, target = levels.stretch, PREVIEW_STRETCH_TARGET
+    if level >= target:
+        return 0.5
+    if level <= 0.0:
+        return PREVIEW_MIDTONE_MIN
+    # mtf(level, midtone) == target, solved for midtone.
+    midtone = level * (1.0 - target) / (level + target - 2.0 * level * target)
+    return float(np.clip(midtone, PREVIEW_MIDTONE_MIN, 0.5))
+
+
+def preview_stretch_midtone(strength: float) -> float:
+    """Midtones balance of a Preview stretch strength, in percent."""
+    fraction = min(max(float(strength), 0.0), 100.0) / 100.0
+    return 0.5 * (PREVIEW_MIDTONE_MIN / 0.5) ** fraction
+
+
+def preview_stretch_strength(midtone: float) -> float:
+    """Preview stretch strength, in percent, of a midtones balance."""
+    midtone = min(max(float(midtone), PREVIEW_MIDTONE_MIN), 0.5)
+    strength = 100.0 * float(np.log(midtone / 0.5) / np.log(PREVIEW_MIDTONE_MIN / 0.5))
+    return min(max(strength, 0.0), 100.0)
 
 
 def sample_indices(full_size: int, working_size: int) -> np.ndarray:
@@ -2241,9 +2395,13 @@ class SpikeWorker(QThread):
     computed, so dragging a slider never queues up a backlog. A pending push
     always takes priority over a pending preview.
 
-    Each star source, catalog stars or stars detected in the image, is built
-    on this thread the first time it is needed and reused for every later
-    job. sirilpy serializes its requests, so the catalog can be loaded here.
+    Each job names the full-resolution image its stars are measured on: the
+    image itself, or a linear image's preview stretch. Each star source,
+    catalog stars or stars detected in the image, is built on this thread
+    the first time it is needed and reused for every later job on the same
+    image. sirilpy serializes its requests, so the catalog can be loaded
+    here; its star positions don't depend on the image's pixels and are
+    kept when the image changes.
     """
 
     preview_done = pyqtSignal(int, object, object)
@@ -2258,29 +2416,38 @@ class SpikeWorker(QThread):
     # Catalog stars loaded; whether they line up only in the flipped frame.
     catalog_loaded = pyqtSignal(bool)
 
-    def __init__(self, full_rgb: np.ndarray, siril, parent=None):
+    def __init__(self, siril, parent=None):
         super().__init__(parent)
-        self._full_rgb = full_rgb
         self._siril = siril
+        # The image the cached star sources were measured on.
+        self._star_image: np.ndarray | None = None
         self._star_sources: dict[str, DetectedStars | CatalogStars] = {}
+        # Catalog star positions (x, y, magnitudes) from radec2pix.
+        self._catalog_positions: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self._catalog_error: str | None = None
         self._condition = threading.Condition()
         self._preview_job: tuple[int, dict] | None = None
         self._push_job: dict | None = None
         self._stopping = False
 
-    def _stars(self, star_source: str) -> DetectedStars | CatalogStars:
+    def _stars(
+        self, star_source: str, star_image: np.ndarray
+    ) -> DetectedStars | CatalogStars:
+        if star_image is not self._star_image:
+            # A new preview stretch or image type: measure the stars again.
+            self._star_image = star_image
+            self._star_sources = {}
         stars = self._star_sources.get(star_source)
         if stars is None:
             if star_source == "catalog":
-                stars = self._load_catalog_stars()
+                stars = self._load_catalog_stars(star_image)
                 self.catalog_loaded.emit(stars.flipped)
             else:
                 self.status_changed.emit(
                     "Detecting stars on the full-resolution image…"
                 )
                 try:
-                    stars = DetectedStars(self._full_rgb)
+                    stars = DetectedStars(star_image)
                 finally:
                     self.status_changed.emit("")
             self._star_sources[star_source] = stars
@@ -2290,18 +2457,21 @@ class SpikeWorker(QThread):
         """Load the catalog stars again when next used: the plate solution changed."""
         with self._condition:
             self._star_sources.pop("catalog", None)
+            self._catalog_positions = None
             self._catalog_error = None
 
-    def _load_catalog_stars(self) -> CatalogStars:
+    def _load_catalog_stars(self, star_image: np.ndarray) -> CatalogStars:
         """Catalog stars. A failure is kept, so later jobs fail at once."""
         if self._catalog_error is not None:
             raise CatalogUnavailable(self._catalog_error)
         self.status_changed.emit("Loading stars from the catalog…")
         try:
-            x, y, magnitudes = catalog_star_positions(
-                self._siril, CATALOG_DEPTH, self._full_rgb.shape[:2]
-            )
-            return CatalogStars(self._full_rgb, x, y, magnitudes)
+            if self._catalog_positions is None:
+                self._catalog_positions = catalog_star_positions(
+                    self._siril, CATALOG_DEPTH, star_image.shape[:2]
+                )
+            x, y, magnitudes = self._catalog_positions
+            return CatalogStars(star_image, x, y, magnitudes)
         except Exception as exc:
             self._catalog_error = (
                 str(exc)
@@ -2313,11 +2483,22 @@ class SpikeWorker(QThread):
             self.status_changed.emit("")
 
     def _render(self, job: dict) -> tuple[np.ndarray, np.ndarray, int]:
-        """The result, the selection map and the number of selected stars."""
+        """
+        The result, the selection map and the number of selected stars.
+
+        A job's ``star_image`` is the full-resolution image its stars are
+        measured on. With ``linear`` set to (linear image, midtones balance),
+        ``base_rgb`` is that image's preview stretch and the result is
+        returned in linear units (see spikes_to_linear).
+        """
         job = dict(job)
-        stars = self._stars(job.pop("star_source"))
+        stars = self._stars(job.pop("star_source"), job.pop("star_image"))
         weights = stars.selection_weights(**job.pop("selection"))
+        linear = job.pop("linear", None)
         result, selection = render_spikes(stars=stars, weights=weights, **job)
+        if linear is not None:
+            linear_base, midtone = linear
+            result = spikes_to_linear(linear_base, job["base_rgb"], result, midtone)
         return result, selection, int(np.count_nonzero(weights > SELECTION_EPSILON))
 
     def submit_preview(self, job_id: int, kwargs: dict) -> None:
@@ -2398,7 +2579,8 @@ class NumericControl(QWidget):
     """
     Slider plus an editable value box with native up/down step buttons.
     Double-clicking the slider sets the reset value: the initial value until
-    setResetValue changes it.
+    setResetValue changes it. ``reset_name`` names the reset value in the
+    slider's tooltip.
     """
 
     valueChanged = pyqtSignal(float)
@@ -2411,10 +2593,12 @@ class NumericControl(QWidget):
         value: float,
         decimals: int = 2,
         suffix: str = "",
+        reset_name: str = "saved value",
     ):
         super().__init__()
         self.scale = 10 ** int(decimals)
         self.reset_value = float(value)
+        self.reset_name = reset_name
         self._description = ""
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.installEventFilter(self)
@@ -2470,7 +2654,9 @@ class NumericControl(QWidget):
         reset_text = (
             self.spin.textFromValue(self.reset_value) + self.spin.suffix()
         ).replace(" ", "\u00a0")
-        reset_hint = f"Double-click the slider to reset it to the saved value, {reset_text}."
+        reset_hint = (
+            f"Double-click the slider to reset it to the {self.reset_name}, {reset_text}."
+        )
         super().setToolTip(self._description)
         self.spin.setToolTip(self._description)
         self.slider.setToolTip(
@@ -3345,6 +3531,19 @@ class TelescopeSpikesWindow(QMainWindow):
                 "They are clipped for processing, but pixels the spikes do "
                 "not touch are returned unchanged."
             )
+        # Spikes are drawn on working_full: the image itself, or a linear
+        # image's preview stretch with midtones balance working_midtone
+        # (None for the image itself). A linear image is recognized from its
+        # star pixels and opens with the automatic preview stretch.
+        levels = star_pixel_levels(self.base_full)
+        self.opened_linear = looks_linear(levels)
+        self.automatic_stretch = float(
+            round(preview_stretch_strength(automatic_midtone(levels)))
+        )
+        self.working_full = self.base_full
+        self.working_midtone: float | None = None
+        if self.opened_linear:
+            self.set_working_image(preview_stretch_midtone(self.automatic_stretch))
         # Catalog brightness needs a plate solution: None while it can be
         # used, otherwise the reason it can't.
         self.plate_solved = image_plate_solved(self.siril, self.base_full.shape[:2])
@@ -3389,7 +3588,7 @@ class TelescopeSpikesWindow(QMainWindow):
         self._create_controls()
         self._create_layout()
 
-        self.worker = SpikeWorker(self.base_full, self.siril, self)
+        self.worker = SpikeWorker(self.siril, self)
         self.worker.status_changed.connect(self.on_worker_status)
         self.worker.selection_counted.connect(self.on_selection_counted)
         self.worker.catalog_unavailable.connect(self.on_catalog_unavailable)
@@ -3407,11 +3606,18 @@ class TelescopeSpikesWindow(QMainWindow):
         self.timer.setSingleShot(True)
         self.timer.setInterval(240)
         self.timer.timeout.connect(self.request_preview)
+        # Stretching the full-resolution image waits until the Preview
+        # stretch slider settles.
+        self.stretch_timer = QTimer(self)
+        self.stretch_timer.setSingleShot(True)
+        self.stretch_timer.setInterval(240)
+        self.stretch_timer.timeout.connect(self.update_working_image)
 
         self._connect_signals()
         self.apply_settings(self.saved_settings)
         self.set_reset_values(self.saved_settings)
         self.update_catalog_availability()
+        self.update_image_type_controls()
         self.update_star_source_controls()
         self.update_spike_controls()
         self.update_mask_enabled()
@@ -3448,6 +3654,27 @@ class TelescopeSpikesWindow(QMainWindow):
         self.show_original_button.setToolTip(
             "Show the original image instead of the preview with spikes. Hold "
             "Space to show it only while the key is down."
+        )
+
+        # Image. The image type and preview stretch belong to the image, so
+        # they are not saved with the settings.
+        self.image_type_combo = QComboBox()
+        for key, label in IMAGE_TYPES:
+            self.image_type_combo.addItem(label, key)
+        self.image_type_combo.setCurrentIndex(
+            self.image_type_combo.findData(
+                "linear" if self.opened_linear else "stretched"
+            )
+        )
+        self.preview_stretch_control = NumericControl(
+            0, 100, 1, self.automatic_stretch, 0, "%", reset_name="automatic value"
+        )
+        self.preview_midtone_label = SecondaryLabel()
+        self.preview_midtone_label.setWordWrap(True)
+        self.preview_midtone_label.setToolTip(
+            "Siril's mtf command with this midtones balance, or Histogram "
+            "Transformation with the same midtones value, applies exactly the "
+            "preview stretch."
         )
 
         # Star selection.
@@ -3651,6 +3878,38 @@ class TelescopeSpikesWindow(QMainWindow):
             "QLabel { color: #d29922; font-weight: bold; padding: 0 4px 6px 4px; }"
         )
 
+        image_form = QFormLayout()
+        self.image_form = image_form
+        self.add_form_row(
+            image_form,
+            "Image data",
+            self.image_type_combo,
+            "Whether the image is stretched or still linear. Chosen "
+            "automatically from the brightness of the image's stars.\n"
+            "Stretched: spikes are added to the image as it is.\n"
+            "Linear (stars-only): for a linear stars-only image, such as a "
+            "star mask from star removal on linear data. The preview shows "
+            "the image with Preview stretch applied, and spikes are drawn on "
+            "that view. Send to Siril adds them to the linear data, so they "
+            "stretch along with the stars.",
+        )
+        self.add_form_row(
+            image_form,
+            "Preview stretch",
+            self.preview_stretch_control,
+            "How strongly the preview stretches the linear image. Stars are "
+            "selected and spikes drawn on the stretched view, so stretching "
+            "the result about this much in Siril shows the spikes as "
+            "previewed; a stronger stretch shows them longer and brighter, a "
+            "weaker one shorter and dimmer. The automatic value, set when the "
+            "window opens, suits most star fields.",
+        )
+        image_form.addRow(self.preview_midtone_label)
+        self.image_section = CollapsibleSection(
+            "Image", "Show or hide the image controls."
+        )
+        self.image_section.set_content_layout(image_form)
+
         selection_form = QFormLayout()
         self.selection_form = selection_form
         self.add_form_row(
@@ -3829,6 +4088,7 @@ class TelescopeSpikesWindow(QMainWindow):
         left = QVBoxLayout()
         left.addWidget(identity)
         left.addWidget(self.input_note)
+        left.addWidget(self.image_section)
         left.addWidget(self.selection_section)
         left.addWidget(self.spikes_section)
         left.addWidget(self.mask_section)
@@ -3911,6 +4171,8 @@ class TelescopeSpikesWindow(QMainWindow):
             self.update_spike_controls
         )
         self.fringes_control.valueChanged.connect(self.update_spike_controls)
+        self.image_type_combo.currentIndexChanged.connect(self.on_image_type_changed)
+        self.preview_stretch_control.valueChanged.connect(self.on_preview_stretch_changed)
         self.star_source_combo.currentIndexChanged.connect(
             self.update_star_source_controls
         )
@@ -4063,6 +4325,65 @@ class TelescopeSpikesWindow(QMainWindow):
         self.fringe_spacing_control.setEnabled(fringes_enabled)
         self.fringe_spacing_label.setEnabled(fringes_enabled)
 
+    # ----- image type ------------------------------------------------------------
+
+    def image_type(self) -> str:
+        """The image type chosen: "stretched" or "linear"."""
+        return str(self.image_type_combo.currentData())
+
+    def preview_midtone(self) -> float:
+        """Midtones balance of the Preview stretch setting."""
+        return preview_stretch_midtone(self.preview_stretch_control.value())
+
+    def update_image_type_controls(self) -> None:
+        """Show the Preview stretch controls for linear images only."""
+        linear = self.image_type() == "linear"
+        self.image_form.setRowVisible(self.preview_stretch_control, linear)
+        self.image_form.setRowVisible(self.preview_midtone_label, linear)
+        midtone = f"{self.preview_midtone():.5f}"
+        self.preview_midtone_label.setText(
+            f"Midtones balance {midtone} (in Siril: mtf 0 {midtone} 1)"
+        )
+        self.update_input_note()
+
+    def on_image_type_changed(self, *_args) -> None:
+        self.update_image_type_controls()
+        self.update_working_image()
+
+    def on_preview_stretch_changed(self, *_args) -> None:
+        self.update_image_type_controls()
+        self.stretch_timer.start()
+
+    def set_working_image(self, midtone: float | None) -> bool:
+        """
+        Draw spikes on the image itself (``midtone`` None) or on its preview
+        stretch with midtones balance ``midtone``. Whether the image changed.
+        """
+        if midtone == self.working_midtone:
+            return False
+        self.working_full = (
+            self.base_full if midtone is None else stretch_image(self.base_full, midtone)
+        )
+        self.working_midtone = midtone
+        return True
+
+    def update_working_image(self) -> None:
+        """
+        Apply the image type and Preview stretch: rebuild the image spikes
+        are drawn on and the preview base, then request a new preview. The
+        worker measures the stars again on the new image.
+        """
+        self.stretch_timer.stop()
+        midtone = self.preview_midtone() if self.image_type() == "linear" else None
+        if not self.set_working_image(midtone):
+            return
+        self.set_preview_base(self._preview_resolution)
+        # As with a new preview resolution, the viewer keeps the processed
+        # image until the new preview is ready; the original shows at once.
+        if self.show_original_button.isChecked():
+            self.show_current_view()
+        self.schedule_preview()
+
     # ----- star source -----------------------------------------------------------
 
     UNSOLVED_REASON = (
@@ -4070,9 +4391,12 @@ class TelescopeSpikesWindow(QMainWindow):
         "plate solution from another file of the same image."
     )
 
+    # What the image should be, by (image type, star source).
     INPUT_NOTES = {
-        "catalog": "Use a stretched (non-linear), plate-solved image.",
-        "image": "Use a stretched (non-linear) stars-only image.",
+        ("stretched", "catalog"): "Use a stretched (non-linear), plate-solved image.",
+        ("stretched", "image"): "Use a stretched (non-linear) stars-only image.",
+        ("linear", "catalog"): "Use a linear, plate-solved stars-only image.",
+        ("linear", "image"): "Use a linear stars-only image.",
     }
 
     def star_source(self) -> str:
@@ -4090,7 +4414,10 @@ class TelescopeSpikesWindow(QMainWindow):
             self.selection_form.setRowVisible(control, catalog)
         for control in (self.min_diameter_control, self.feather_control):
             self.selection_form.setRowVisible(control, not catalog)
-        self.input_note.setText(self.INPUT_NOTES[self.star_source()])
+        self.update_input_note()
+
+    def update_input_note(self) -> None:
+        self.input_note.setText(self.INPUT_NOTES[(self.image_type(), self.star_source())])
 
     def show_star_source(self, star_source: str) -> None:
         """Show ``star_source``, or Size in image while the catalog can't be used."""
@@ -4492,10 +4819,11 @@ class TelescopeSpikesWindow(QMainWindow):
     def set_preview_base(self, requested: int) -> None:
         """
         Build the preview image for a Preview resolution choice: the longest
-        side in pixels, or 0 for full resolution.
+        side in pixels, or 0 for full resolution. A linear image's preview
+        shows its preview stretch.
         """
         max_side = max(self.base_full.shape[:2]) if requested == 0 else requested
-        self.preview_base = resize_preview(self.base_full, max_side)
+        self.preview_base = resize_preview(self.working_full, max_side)
         self.preview_scale = self.preview_base.shape[1] / self.base_full.shape[1]
         self._original_image = to_qimage(self.preview_base)
         self._processed_image = None
@@ -4535,6 +4863,7 @@ class TelescopeSpikesWindow(QMainWindow):
             self._preview_job_id,
             dict(
                 base_rgb=self.preview_base,
+                star_image=self.working_full,
                 blocked_mask=self.preview_mask,
                 **self.spike_parameters(preview=True),
             ),
@@ -4574,11 +4903,23 @@ class TelescopeSpikesWindow(QMainWindow):
     # ----- push --------------------------------------------------------------------
 
     def push_to_siril(self) -> None:
+        # A Preview stretch change still waiting for the slider to settle
+        # applies first, so the result matches the settings shown.
+        if self.stretch_timer.isActive():
+            self.update_working_image()
         self.push_button.setEnabled(False)
         self.push_button.setText("Rendering full resolution…")
+        # Spikes drawn on a preview stretch come back in linear units.
+        linear = (
+            None
+            if self.working_midtone is None
+            else (self.base_full, self.working_midtone)
+        )
         self.worker.submit_push(
             dict(
-                base_rgb=self.base_full,
+                base_rgb=self.working_full,
+                star_image=self.working_full,
+                linear=linear,
                 blocked_mask=self.blocked_mask(self.base_full.shape[:2], 1.0),
                 **self.spike_parameters(preview=False),
             )

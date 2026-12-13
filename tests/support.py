@@ -155,6 +155,74 @@ def catalog_starfield(
     return image.copy(), stars.copy()
 
 
+# Magnitude whose star peaks exactly at 1.0 in linear star fields; brighter
+# stars have clipped (saturated) cores.
+LINEAR_SATURATION_MAGNITUDE = 8.0
+
+
+def _linear_stars(
+    height: int, width: int, stars: np.ndarray, seed: int
+) -> np.ndarray:
+    """
+    Linear stars-only image: each (row, column, magnitude) star a compact
+    Gaussian whose peak follows its flux, clipped at 1.0 like a saturated
+    core, on a black background with the faint residue star removal leaves.
+    """
+    rng = np.random.default_rng(seed)
+    image = np.abs(rng.normal(0.0, 2e-5, (height, width, 3))).astype(np.float32)
+    for row, column, magnitude in stars:
+        peak = 10.0 ** (-0.4 * (magnitude - LINEAR_SATURATION_MAGNITUDE))
+        sigma = 1.3
+        tint = rng.uniform(0.7, 1.0, 3).astype(np.float32)
+        radius = int(sigma * 8) + 2
+        y0, y1 = max(int(row) - radius, 0), min(int(row) + radius + 1, height)
+        x0, x1 = max(int(column) - radius, 0), min(int(column) + radius + 1, width)
+        sy, sx = np.mgrid[y0:y1, x0:x1]
+        profile = peak * np.exp(
+            -((sy - row) ** 2 + (sx - column) ** 2) / (2 * sigma * sigma)
+        )
+        image[y0:y1, x0:x1] += profile[..., None] * tint
+    image = np.clip(image, 0.0, 1.0).astype(np.float32)
+    image.setflags(write=False)
+    return image
+
+
+@functools.lru_cache(maxsize=None)
+def _linear_starfield(height: int, width: int, n_stars: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    magnitudes = np.clip(13.5 - rng.exponential(1.6, n_stars), 4.0, 13.5)
+    stars = np.column_stack(
+        [rng.uniform(3.0, height - 3.0, n_stars), rng.uniform(3.0, width - 3.0, n_stars), magnitudes]
+    )
+    return _linear_stars(height, width, stars, seed)
+
+
+def linear_starfield(
+    height: int, width: int, n_stars: int = 700, seed: int = 31
+) -> np.ndarray:
+    """A linear (unstretched) RGB stars-only field, top-down rows, 0..1."""
+    return _linear_starfield(height, width, n_stars, seed).copy()
+
+
+@functools.lru_cache(maxsize=None)
+def _linear_catalog_starfield(
+    height: int, width: int, n_stars: int, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    _image, stars = _catalog_starfield(height, width, n_stars, seed)
+    return _linear_stars(height, width, stars, seed), stars
+
+
+def linear_catalog_starfield(
+    height: int, width: int, n_stars: int = 700, seed: int = 21
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    The stars of catalog_starfield as a linear stars-only image (no nebula or
+    galaxy), top-down rows, 0..1, and the same star catalog.
+    """
+    image, stars = _linear_catalog_starfield(height, width, n_stars, seed)
+    return image.copy(), stars.copy()
+
+
 class FakeSiril:
     """The parts of sirilpy.SirilInterface the window uses."""
 

@@ -1,11 +1,12 @@
 # Telescope Spikes
 
 A Python script for [Siril](https://siril.org/) that adds diffraction spikes to
-the stars of a stretched image. On a plate-solved image the stars come from
-Siril's star catalog, so a full image with nebulae and galaxies gets spikes
-only on its stars. A stars-only image can instead have its stars detected in
-the image. You adjust the spikes against a live preview, then send the result
-back to Siril as a single undoable step.
+the stars of a stretched image, or of a linear stars-only image. On a
+plate-solved image the stars come from Siril's star catalog, so a full image
+with nebulae and galaxies gets spikes only on its stars. A stars-only image
+can instead have its stars detected in the image. You adjust the spikes
+against a live preview, then send the result back to Siril as a single
+undoable step.
 
 ## Features
 
@@ -22,6 +23,10 @@ back to Siril as a single undoable step.
     set of spikes.
   - **Size in image** (stars-only images): stars detected in the image,
     chosen and sized by diameter.
+- Linear stars-only images, such as the star layer from star removal on
+  linear data: the preview shows the image with an adjustable preview
+  stretch, and the spikes go back to Siril as linear data, so they stretch
+  along with the stars. Linear images are recognized automatically.
 - A stars-only image saved without its header, as some star-removal tools do,
   can take the plate solution from the original or starless image, so
   Catalog brightness works on it too.
@@ -88,12 +93,22 @@ release. Saved settings are stored separately and are kept.
 
 ## Usage
 
-1. Load a stretched (non-linear) image in Siril: a plate-solved image, with or
-   without nebulae and galaxies, or a stars-only image such as the star layer
-   from StarNet.
+1. Load an image in Siril: a stretched (non-linear) plate-solved image, with
+   or without nebulae and galaxies, or a stars-only image such as the star
+   layer from StarNet, stretched or still linear.
 2. Run the script. On a plate-solved image it uses **Catalog brightness**;
    otherwise it detects the stars in the image, which takes a few seconds on
    large images.
+
+   A linear image is recognized automatically: **Image data** shows **Linear
+   (stars-only)** and the preview shows the image with **Preview stretch**
+   applied. Set Preview stretch close to how you will stretch the stars.
+   Spikes are drawn on that view, and **Send to Siril** adds them to the
+   linear data, so after your own stretch they look as previewed. A
+   stronger stretch shows them somewhat longer and brighter, a weaker one
+   shorter and dimmer. The midtones value below the slider reproduces the
+   preview stretch exactly with Siril's `mtf` command or Histogram
+   Transformation.
 
    If the image lost its plate solution but another file of the same image
    has one, such as the original or the starless image saved by a
@@ -113,6 +128,16 @@ release. Saved settings are stored separately and are kept.
 Every control has a tooltip with more detail.
 
 ## Controls
+
+### Image
+
+| Control | Range | Default | Effect |
+|---|---|---|---|
+| Image data | Stretched, Linear (stars-only) | recognized from the image | Whether the image is stretched or still linear. On a linear image, spikes are drawn on its preview stretch and added to the linear data. |
+| Preview stretch | 0–100% | automatic | Linear images: how strongly the preview stretches the image, from none to very strong. Stars are selected and measured on the stretched view. Double-click the slider to return to the automatic value. |
+
+The image type and preview stretch belong to the image, so they are not
+saved with the settings and Reset to defaults leaves them as they are.
 
 ### Star selection
 
@@ -242,6 +267,8 @@ python3 -m venv .venv
 - `tests/test_window.py` operates the window with simulated mouse and keyboard
   input: settings, mask editing, double-click to fit, Space, and sending to
   Siril.
+- `tests/test_linear.py` covers linear stars-only images: recognizing them,
+  the preview stretch, and the linear result sent to Siril.
 
 Tests marked as expected failures (xfail) document known limitations.
 
