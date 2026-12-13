@@ -47,7 +47,7 @@ Features:
 Install: put this file in a folder listed under Preferences -> Scripts in Siril,
 refresh the scripts list, then run it from the Scripts menu.
 
-Version:  1.3.0
+Version:  1.4.0
 Author:   Damien Stuart
 License:  GPL-3.0-or-later
 Requires: Siril >= 1.4.0 with sirilpy (scipy and PyQt6 are installed on first run).
@@ -142,7 +142,7 @@ from PyQt6.QtWidgets import (
 
 
 APP_TITLE = "Telescope Spikes"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "Damien Stuart"
 PREVIEW_MAX = 2400
 # Preview resolutions offered, as (label, longest side in pixels); 0 means
