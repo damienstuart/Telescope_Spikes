@@ -150,9 +150,8 @@ Saved settings: `star_source`, `magnitude_limit`, `magnitude_fade`.
 ## Plate solution from another file
 
 Some star-removal tools save the stars-only image without a FITS header, so it
-loses the plate solution its source image had. Siril's StarXTerminator script
-writes the stars image with no header; the starless image keeps it because it
-replaces the loaded image's pixels.
+loses the plate solution its source image had, while the starless image keeps
+it.
 
 - While the image isn't plate-solved, **Copy plate solution…** shows below the
   reason. It reads the header of a FITS file (plain, gzip, or tile-compressed
@@ -205,6 +204,6 @@ replaces the loaded image's pixels.
   the processed IC 1396 image, without markers or annotation tags on Siril's
   display.
 - `show -clear` removes the markers of a direct conesearch.
-- Copy plate solution gave the stars image saved by Siril's StarXTerminator
-  script the plate solution of its starless image, and Catalog brightness
-  then worked on it.
+- Copy plate solution gave a stars-only image saved without a header the
+  plate solution of its starless image, and Catalog brightness then worked on
+  it.
