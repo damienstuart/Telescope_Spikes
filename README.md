@@ -8,6 +8,8 @@ can instead have its stars detected in the image. You adjust the spikes
 against a live preview, then send the result back to Siril as a single
 undoable step.
 
+![The Telescope Spikes window, adding JWST-pattern spikes to catalog-selected stars on a narrowband image of IC 1396](docs/images/telescope-spikes-window.jpg)
+
 ## Features
 
 - Spike patterns: 4, 6 or 8 spikes, or the patterns of the James Webb (JWST)
